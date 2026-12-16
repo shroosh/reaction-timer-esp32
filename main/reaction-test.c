@@ -16,13 +16,15 @@
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_log.h"
+#include <float.h>
 
 // Custom components
 #include "gpio_io.h"
-#include "portmacro.h"
-#include <string.h>
 
 static const char* TAG = "reaction-test";
+
+#define MIN_DELAY_MS 4000
+#define MAX_DELAY_MS 10000
 
 static const gpio_num_t red_pin = GPIO_NUM_15;
 static const gpio_num_t green_pin = GPIO_NUM_16;
@@ -32,7 +34,7 @@ TaskHandle_t handleMainTask = NULL;
 TaskHandle_t handleTimerTask = NULL;
 TaskHandle_t handleWriteTask = NULL;
 
-static QueueHandle_t time_queue;
+static QueueHandle_t timer_queue;
 static QueueHandle_t button_queue;
 
 typedef enum {
@@ -41,25 +43,51 @@ typedef enum {
 } button_event;
 
 void MainTask(void* arg) {
-    button_event msg;
+    while (1) {
+	button_event msg;
 
-    do {
-	xQueueReceive(button_queue, &msg, portMAX_DELAY);
-    } while (msg != START_GAME);
+	// Waits for a queue to start the game.
+        do {
+    	xQueueReceive(button_queue, &msg, portMAX_DELAY);
+        } while (msg != START_GAME);
+    
+	// Makes the LED red and waits a random delay.
+	red_light(red_pin, green_pin);
+	uint32_t random_delay = MIN_DELAY_MS + (esp_random() % (MAX_DELAY_MS - MIN_DELAY_MS + 1));
+	vTaskDelay(pdMS_TO_TICKS(random_delay));
+	xQueueReset(button_queue);
 
-    ESP_LOGI(TAG, "start game called!");
+	// Start the "timer" and put the LED to green.
+	int64_t start_time = esp_timer_get_time();
+	green_light(red_pin, green_pin);
 
-    do {
-	xQueueReceive(button_queue, &msg, portMAX_DELAY);
-    } while (msg != STOP_TIMER);
-
-    ESP_LOGI(TAG, "stop timer called!");
-
-    vTaskDelete(NULL);
+	// Waits for a queue to stop the timer.
+        do {
+    	xQueueReceive(button_queue, &msg, portMAX_DELAY);
+        } while (msg != STOP_TIMER);
+    
+	light_off(red_pin, green_pin);	
+	float total_time = (esp_timer_get_time() - start_time) / 1000.f;
+	xQueueSend(timer_queue, &total_time, 0);
+    }
 }
 
 void TimerTask(void* arg) {
-    vTaskDelete(NULL);
+    float high_score = FLT_MAX;
+    float new_time;
+
+    while (1) {
+	if (xQueueReceive(timer_queue, &new_time, portMAX_DELAY) == pdTRUE) {
+	    ESP_LOGI(TAG, "Your reaction time: %.3f ms", new_time);
+
+	    if (new_time < high_score) {
+		high_score = new_time;
+		ESP_LOGI(TAG, "New high score!");
+	    } else {
+		ESP_LOGI(TAG, "Your high score is: %.3f ms", high_score);
+	    }
+	}
+    }
 }
 
 void WriteTask(void* arg) {
@@ -67,12 +95,10 @@ void WriteTask(void* arg) {
 }
 
 static void button_down(void *arg, void *user_data) {
-    ESP_LOGI(TAG, "sending stop timer...");
     button_event msg = STOP_TIMER;
     xQueueSend(button_queue, &msg, 0);
 }
 static void button_double_click(void *arg, void *user_data) {
-    ESP_LOGI(TAG, "sending start game...");
     button_event msg = START_GAME;
     xQueueSend(button_queue, &msg, 0);
 }
@@ -81,9 +107,10 @@ void app_main(void)
 {
     // Initalize the LED pins.
     init_pins(red_pin, green_pin);
+    light_off(red_pin, green_pin);
 
     // Initalize queues before buttons.
-    time_queue = xQueueCreate(1, sizeof(int));
+    timer_queue = xQueueCreate(1, sizeof(float));
     button_queue = xQueueCreate(3, sizeof(button_event));
 
     // Initalize the button's pin.
